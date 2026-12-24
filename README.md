@@ -70,8 +70,8 @@ ImageSearch/
 
 ## 环境要求
 
-- **Python 3.10+**（依赖 PyTorch，建议 3.10/3.11），当前环境**Python 3.11.11**
-- **Node.js 18+**（前端），当前环境**Node.js 22.17.1**
+- **Python 3.10+**（依赖 PyTorch，建议 3.10/3.11），项目建议使用 Python 3.11
+- **Node.js 22.12+**（前端，建议使用 Node.js 22 LTS）
 - **CUDA（可选）**：有 NVIDIA GPU 可加速特征提取，无则自动回退 CPU，需要在config.yml文件中设置`device: cpu`
 
 ---
@@ -103,6 +103,12 @@ ImageSearch/
   ```bash
   # 查看cuda版本
   nvidia-smi
+
+  # CUDA 12.8：先装匹配的 PyTorch wheel，再执行上面的 requirements 安装
+  pip install torch==2.11.0+cu128 torchvision==0.26.0+cu128 --index-url https://download.pytorch.org/whl/cu128
+
+  # 纯 CPU：改用下列命令，并将 config/config.yml 的 device 设为 cpu
+  pip install torch==2.11.0+cpu torchvision==0.26.0+cpu --index-url https://download.pytorch.org/whl/cpu
   ```
 
   > `faiss-cpu` 可替换为 `faiss-gpu`（需匹配 CUDA 版本）。`torch`/`torchvision` 建议按官方指引安装对应 CUDA 版本。
@@ -145,6 +151,29 @@ npm run dev
 ```
 
 开发模式启动后，首页会检测后端连通状态，绿色圆点表示已连接。
+
+---
+
+## Docker 部署（仅后端）
+
+Electron 仍在宿主机运行，Docker Compose 在 Linux 容器里运行 FastAPI，默认使用 **CPU**。它只发布 `127.0.0.1:8000`，不适合直接对外网提供服务。启动前请确保 `module/` 已有两份模型权重，且宿主机的 8000 端口未被本地 FastAPI 占用。
+
+在项目根目录运行（Windows PowerShell）：
+
+```powershell
+$env:IMAGESEARCH_HOST_GALLERY = 'E:/Photos'  # 改成已有的图库根目录，使用绝对路径
+docker compose up -d --build --wait
+docker compose ps
+```
+
+macOS/Linux 使用 `export IMAGESEARCH_HOST_GALLERY=/absolute/path/to/photos`，再运行相同的 `docker compose` 命令。也可以将 `IMAGESEARCH_HOST_GALLERY=E:/Photos` 写入项目根目录的 `.env`。如需重新执行 Compose 命令，请保持这个变量已设置。
+
+验证后端：浏览器打开 `http://127.0.0.1:8000/retrieve/display/model`，应返回 `vgg16` 和 `openclip`。然后在宿主机打开另一终端，在 `frontend/` 下执行 `npm ci` 和 `npm run dev`。
+
+- 桌面端选的**图库目录**必须是共享根目录或其子目录。原图与模型权重均只读挂载；后端会把宿主机路径映射到 `/app/gallery`，返回结果时再转回宿主机路径。查询图可以在共享目录外，桌面端会在搜索时临时上传该图片。
+- SQLite、缩略图、特征向量分别保存在 Compose 命名卷中。启动时自动初始化数据库；`docker compose down` 不删除卷，`down -v` 会删除卷。宿主机已有的数据库或向量不会被导入，首次需重新登记图库、生成特征。
+- 不要用同一组数据卷把图库根目录指向另一批图片。要切换整个共享目录，可用另一个 Compose 项目（例如在 `compose` 后加 `-p imagesearch-other`）；也可以在同一个共享根目录下选择不同子目录。
+- 构建需要访问 Docker Hub、Debian 软件源、PyPI 和 PyTorch CPU wheel 仓库。启动失败可查看 `docker compose logs backend`；若基础镜像无法拉取，请先检查 Docker Desktop 的代理或网络。
 
 ---
 

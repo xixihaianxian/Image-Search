@@ -1,0 +1,39 @@
+services:
+  backend:
+    build:
+      context: .
+      args:
+        PYTHON_IMAGE: ${IMAGESEARCH_PYTHON_IMAGE:-python:3.11-slim-bookworm}
+    environment:
+      IMAGESEARCH_GALLERY_ROOT: /app/gallery
+      IMAGESEARCH_HOST_GALLERY: ${IMAGESEARCH_HOST_GALLERY:?Set IMAGESEARCH_HOST_GALLERY to your local photo directory}
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - type: bind
+        source: ${IMAGESEARCH_HOST_GALLERY:?Set IMAGESEARCH_HOST_GALLERY to your local photo directory}
+        target: /app/gallery
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./module
+        target: /app/module
+        read_only: true
+        bind:
+          create_host_path: false
+      - database:/app/data
+      - thumbnails:/app/upload
+      - vectors:/app/vector
+    shm_size: 512m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/retrieve/display/model', timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+volumes:
+  database:
+  thumbnails:
+  vectors:

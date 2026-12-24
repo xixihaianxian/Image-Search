@@ -1,3 +1,4 @@
+from sqlalchemy.engine import URL
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.ext.asyncio import create_async_engine,AsyncSession
 from crud import inquiry
@@ -21,6 +22,10 @@ else:
     echo = database_config["echo"]
     pool_size = database_config["pool_size"]
     max_overflow = database_config["max_overflow"]
+
+if db_path := os.getenv("IMAGESEARCH_DB_PATH"):
+    database_url = URL.create("sqlite+aiosqlite", database=db_path)
+    echo = False
 
 engine = create_async_engine(
     url=database_url,

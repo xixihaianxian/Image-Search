@@ -1,4 +1,4 @@
-# 权重路径
+# vgg16权重路径
 weight_path: module/vgg16-397923af.pth
 
 # 设备

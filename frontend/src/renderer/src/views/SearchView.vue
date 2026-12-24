@@ -117,15 +117,9 @@ async function uploadSelectedBox() {
     URL.revokeObjectURL(sourceUrl)
     const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'))
     if (!blob) throw new Error('无法生成裁剪图片')
-    const formData = new FormData()
     const galleryImagePath = galleryImages.value[0]?.path
     if (!galleryImagePath) throw new Error('请先选择图片库目录')
-    formData.append('anchor', blob, 'anchor.png')
-    formData.append('method', selectedFeatureMethod.value)
-    formData.append('top', String(searchTop.value))
-    formData.append('image_path', galleryImagePath)
-    formData.append('search_model', selectedSearchMode.value)
-    const results = await uploadAnchorBox(formData)
+    const results = await searchUploadedImage(blob, galleryImagePath)
     searchError.value = ''
     searchResults.value = results.map(item => ({
       name: item.name || item.image?.split(/[\\/]/).pop() || '图片',
@@ -263,8 +257,7 @@ async function onFileChange(event) {
     }
   } catch (error) {
     // 接口失败时退回本地预览，保证可用
-    fallbackLocalPreview(file)
-    showToast(error instanceof Error ? error.message : String(error))
+    fallbackLocalPreview(file, filePath)
   }
 }
 
@@ -277,10 +270,10 @@ function releaseQueryObjectUrl() {
 }
 
 // 本地 blob 预览兜底（无路径/接口失败时）
-function fallbackLocalPreview(file) {
+function fallbackLocalPreview(file, path = '') {
   releaseQueryObjectUrl()
   queryObjectUrl = URL.createObjectURL(file)
-  queryImage.value = { url: queryObjectUrl, name: file.name }
+  queryImage.value = { url: queryObjectUrl, name: file.name, path, file }
 }
 
 // 移除已选查询图片
@@ -303,6 +296,7 @@ const lightboxVisible = ref(false)
 // 污染之后 cors 模式的下载/放大请求
 function itemOriginalUrl(item) {
   if (!item) return ''
+  if (item.file) return item.url
   if (item.path) {
     const url = resolveImageUrl(`/retrieve/get/localImage?image=${encodeURIComponent(item.path)}`)
     return `${url}${url.includes('?') ? '&' : '?'}_t=${Date.now()}`
@@ -426,8 +420,18 @@ async function cancelSearch() {
   await restoreGalleryFirstPage()
 }
 
+function searchUploadedImage(image, galleryImagePath) {
+  const formData = new FormData()
+  formData.append('anchor', image, 'query-image')
+  formData.append('method', selectedFeatureMethod.value)
+  formData.append('top', String(searchTop.value))
+  formData.append('image_path', galleryImagePath)
+  formData.append('search_model', selectedSearchMode.value)
+  return uploadAnchorBox(formData)
+}
+
 async function startSearch() {
-  if (!queryImage.value?.path) {
+  if (!queryImage.value?.path && !queryImage.value?.file) {
     showToast('请选择可读取本地路径的查询图片')
     return
   }
@@ -447,10 +451,17 @@ async function startSearch() {
   searchError.value = ''
   searchResults.value = []
   try {
-    await generateFeatures(payload)
-    const results = selectedSearchMode.value === 'swift'
-      ? await swiftSearchImages(payload)
-      : await slowSearchImages(payload)
+    const imageFile = queryImage.value.file
+    let results
+    if (imageFile) {
+      // The selected query image may live outside the Docker gallery mount.
+      results = await searchUploadedImage(imageFile, payload.imagePath)
+    } else {
+      await generateFeatures(payload)
+      results = selectedSearchMode.value === 'swift'
+        ? await swiftSearchImages(payload)
+        : await slowSearchImages(payload)
+    }
     if (requestId !== searchRequestId) return
     searchResults.value = results.map(item => ({
       name: item.name || item.image?.split(/[\\/]/).pop() || '图片',

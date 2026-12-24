@@ -1,36 +1,32 @@
-# 基础镜像
-FROM ubuntu:22.04
+ARG PYTHON_IMAGE=python:3.11-slim-bookworm
+FROM ${PYTHON_IMAGE}
 
-# 安装系统依赖
-RUN apt-get update && \
-    apt-get install -y \
-        curl \
-        sqlite3 \
-        python3 \
-        python3-pip && \
-    curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && \
-    apt-get install -y nodejs && \
-    rm -rf /var/lib/apt/lists/*
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    IMAGESEARCH_DEVICE=cpu \
+    IMAGESEARCH_DB_PATH=/app/data/image_search.db
 
-# 工作目录
-WORKDIR /imagesearch
+WORKDIR /app
 
-# 安装 Python 依赖
-COPY requirements.txt ./requirements.txt
-RUN pip install --no-cache-dir --break-system-packages -r requirements.txt
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
 
-# 安装 Node.js 依赖
-COPY frontend/package*.json ./frontend/
-RUN cd frontend && npm install
+COPY requirements.txt ./
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \
+        torch==2.11.0+cpu torchvision==0.26.0+cpu \
+    && pip install --no-cache-dir -r requirements.txt \
+    && pip check
 
-# 创建数据库
+COPY main.py ./
+COPY config/ ./config/
+COPY crud/ ./crud/
 COPY database/ ./database/
-RUN cd database && \
-    rm -f *.db *.sqlite && \
-    sqlite3 image_search.db < initialize_database.sql
+COPY model/ ./model/
+COPY routers/ ./routers/
+COPY schema/ ./schema/
+COPY static/ ./static/
+COPY utils/ ./utils/
+RUN mkdir -p upload vector module gallery data
 
-# 创建运行目录
-RUN mkdir -p upload vector
-
-# 项目代码
-COPY . .
+EXPOSE 8000
+CMD ["sh", "-c", "python database/init_db.py && exec uvicorn main:app --host 0.0.0.0 --port 8000"]

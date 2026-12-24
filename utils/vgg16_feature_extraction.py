@@ -1,9 +1,9 @@
+from crud.inquiry import load_config
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from torch import nn
 from torchvision import models
-import yaml
 from loguru import logger
 from typing import Optional,Tuple,List
 from PIL import Image
@@ -28,21 +28,6 @@ def array_cosine_similarity(target:np.ndarray,feature:np.ndarray):
     feature_length=np.linalg.norm(feature,ord=2)
     similarity=dot_result/(feature_length*target_length)
     return float(similarity)
-
-def load_config(config_file:Optional[str]):
-    """登录yaml配置文件
-    Args:
-        config_file: yaml配置文件的路径
-    Returns:
-        返回配置文件json数据
-    """
-    try:
-        with open(config_file,"r",encoding="utf-8") as file:
-            config=yaml.safe_load(file)
-        return config
-    except Exception as error:
-        logger.error(f"Failed to get configuration!")
-        raise FileNotFoundError(f"Failed to get configuration!") from None
 
 # 获取模型所属设备
 def get_module_device(module:nn.Module):
@@ -107,7 +92,7 @@ class Vgg16FeatureExtractor:
             # 判断设备存不存在GPU
             if not torch.cuda.is_available():
                 logger.warning(f"CUDA is not available, using CPU")
-                self.device = torch.device(device="cpu")
+                device = "cpu"
         logger.info(f"Using device: {device}")
         self.device = torch.device(device=device)
     def load_vgg16(self):

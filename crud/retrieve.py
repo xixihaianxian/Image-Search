@@ -1,5 +1,6 @@
 from PIL import Image
 from crud import inquiry
+from utils.gallery_paths import gallery_paths
 from pathlib import Path
 from schema import retrieve as retrieve_schema
 from urllib.parse import quote
@@ -40,12 +41,12 @@ async def fetch_image_from_folder(folder:str,config_path:Optional[str])->List[re
         raise FileExistsError(f"{folder} does not exist!") from None
     images=list()
     # 递归的获取目录中的所有文件子目录中的所有文件
-    for file in folder.rglob(pattern="*"):
-        if file.is_file() and file.suffix.lower() in image_extensions:
-            name=file.name
-            image_url=f"/retrieve/get/localImage?image={quote(str(file))}"
-            image_info=retrieve_schema.ImageInfo(name=name,image_url=image_url)
-            images.append(image_info)
+    for file in iter_gallery_images(folder, image_extensions):
+        name=file.name
+        public_path = gallery_paths.to_host(str(file)) if gallery_paths else str(file)
+        image_url=f"/retrieve/get/localImage?image={quote(public_path)}"
+        image_info=retrieve_schema.ImageInfo(name=name,image_url=image_url)
+        images.append(image_info)
     return images
 
 async def loading_image(config_path:str,folder:str,images:List[UploadFile]=File(...))->List[retrieve_schema.ImageInfo]:
@@ -185,6 +186,13 @@ async def generate_thumbnail_image(file_path: str,thumbnail_path: str,thumbnail_
     )
 
 # 登录folder中的图片数据
+def iter_gallery_images(folder: Path, extensions):
+    for path in folder.rglob("*"):
+        if path.suffix.lower() in extensions and path.is_file():
+            if gallery_paths is None or gallery_paths.contains(path):
+                yield path
+
+
 async def loging_folder_images(thumbnail_dir:str,folder:str,config_path:str,db:AsyncSession):
     """
     Args:
@@ -217,20 +225,18 @@ async def loging_folder_images(thumbnail_dir:str,folder:str,config_path:str,db:A
         logger.info(f"Upload {folder} images")
         # 创建目录
         thumbnail_folder_path.mkdir(parents=True,exist_ok=True)
-        for index,file in enumerate(folder_path.rglob("*")):
-            if file.is_file():
-                if file.suffix.lower() in image_extensions:
-                    thumbnail_path=thumbnail_folder_path.joinpath(f"{index:0>4}_thumbnail_{file.name}")
-                    thumbnail_path=await generate_thumbnail_image(file_path=str(file),thumbnail_path=str(thumbnail_path),thumbnail_config=thumbnail_config)
-                    image_data=retrieve_model.Images(
-                        folder_id=folder_id,
-                        path=str(file),
-                        name=file.name,
-                        extension=file.suffix.lower(),
-                        thumbnail_path=f"/upload/{thumbnail_dir}/{Path(thumbnail_path).name}"
-                    )
-                    db.add(image_data)
-                    await db.commit()
+        for index,file in enumerate(iter_gallery_images(folder_path, image_extensions)):
+            thumbnail_path=thumbnail_folder_path.joinpath(f"{index:0>4}_thumbnail_{file.name}")
+            thumbnail_path=await generate_thumbnail_image(file_path=str(file),thumbnail_path=str(thumbnail_path),thumbnail_config=thumbnail_config)
+            image_data=retrieve_model.Images(
+                folder_id=folder_id,
+                path=str(file),
+                name=file.name,
+                extension=file.suffix.lower(),
+                thumbnail_path=f"/upload/{thumbnail_dir}/{Path(thumbnail_path).name}"
+            )
+            db.add(image_data)
+            await db.commit()
     # thumbnail dir 存在，更新thumbnail dir下的数据
     else:
         logger.info(f"Update {folder} images")
@@ -241,7 +247,7 @@ async def loging_folder_images(thumbnail_dir:str,folder:str,config_path:str,db:A
         )
         result = await db.execute(stmt)
         db_paths=result.scalars().all()
-        file_paths=[str(path) for path in folder_path.rglob("*") if path.is_file() and path.suffix.lower() in image_extensions]
+        file_paths=[str(path) for path in iter_gallery_images(folder_path, image_extensions)]
         set_db_paths=set(db_paths)
         missing_paths=[Path(file_path) for file_path in file_paths if file_path not in set_db_paths]
         for missing_path in missing_paths:
@@ -440,7 +446,7 @@ async def batch_insert_feature(image_features:torch.Tensor,image_paths:List,fold
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,detail=f"The number of features doesn't equal the number of paths")
     for image_feature, image_path in zip(image_features, image_paths):
         # 分离计算图+cpu+numpy
-        image_feature=image_feature.detach().cpu().numpy()
+        image_feature=image_feature.detach().float().cpu().numpy()
         relative_path = os.path.relpath(image_path, folder_path)
         relative_path = relative_path+".npy"
         save_path=save_dir.joinpath(relative_path)
@@ -518,7 +524,7 @@ async def openclip_image_feature_vector(image_path:str,config_file:str,db:AsyncS
     # 获取dataset
     images_dataset = openclip_feature_extraction.ClipDataset(images=images,transform=preprocess)
     images_dataloader = data.DataLoader(dataset=images_dataset,batch_size=16,num_workers=2)
-    with torch.no_grad(), torch.autocast(device_type=device.type):
+    with torch.no_grad(), torch.autocast(device_type=device.type, enabled=device.type == "cuda"):
         for images, image_paths in images_dataloader:
             images=images.to(device=device)
             image_features=model.encode_image(images)
@@ -575,10 +581,10 @@ async def feature_by_image_path_from_openclip(image_path:str,config)->np.ndarray
     image=preprocess(image).unsqueeze(0)
     # 将数据移动到设备上
     image=image.to(device=device)
-    with torch.no_grad(), torch.autocast(device_type=device.type):
+    with torch.no_grad(), torch.autocast(device_type=device.type, enabled=device.type == "cuda"):
         image_feature=model.encode_image(image)
         image_feature=F.normalize(input=image_feature,dim=-1,p=2)
-    image_feature=image_feature.squeeze(dim=0).cpu().numpy()
+    image_feature=image_feature.squeeze(dim=0).float().cpu().numpy()
     return image_feature
 
 # 效率低的搜索方法

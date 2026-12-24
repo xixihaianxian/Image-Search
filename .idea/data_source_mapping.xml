@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="DataSourcePerFileMappings">
+    <file url="file://$PROJECT_DIR$/database/image_search.sql" value="870520e6-cae7-4928-8772-81826ad3b7b2" />
+    <file url="file://$PROJECT_DIR$/database/initialize_database.sql" value="870520e6-cae7-4928-8772-81826ad3b7b2" />
+  </component>
+</project>
