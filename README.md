@@ -1,211 +1,89 @@
-# ImageSearch · 本地以图搜图系统
+# ImageSearch · 本地以图搜图
 
-一个**双端**的图片检索项目：`Python` 后端负责深度学习特征提取与相似度检索，`Electron` 桌面端负责交互界面。选择本地图片库目录 → 后端扫盘生成缩略图并入库 → 选一张查询图 → 用 `VGG16` 或 `OpenCLIP` 特征做相似图片搜索，支持全量相似度搜索与 `FAISS` 快速检索，还支持「框选图片局部区域」进行搜索。
+ImageSearch 是一个本地桌面应用：用 Electron + Vue 3 浏览图库，用 FastAPI + PyTorch 提取图像特征，再按相似度返回结果。原图留在你的目录里，应用只登记路径，并在项目内保存缩略图和特征向量。当前分支通过本机分别启动后端和桌面端，不提供 Docker 部署。
 
----
+## 快速开始（Windows PowerShell）
 
-## 功能特性
+以下命令从项目根目录执行。建议使用 **Python 3.11** 和 **Node.js 22.12 或更新版本**，并为后端创建独立的 Python 环境。前后端需要运行在能访问同一图库路径的机器上。
 
-- 📁 **本地图库管理**：选择本地目录，后端递归扫描图片、生成缩略图并入库，支持增量更新。
-- 🖼️ **分页浏览**：无限滚动分页展示图库缩略图。
-- 💻 **两种特征模型**：`VGG16`（512 维）与 `OpenCLIP ViT-B-32`，后端注册模型列表可扩展。
-- 🔍 **两种搜索方式**：
-  - `slow`：全量遍历计算余弦相似度排序；
-  - `swift`：基于 FAISS `IndexFlatIP` 的快速检索（计算相似度的方法仍然是余弦相似度）。
-- ✂️ **框选搜索**：在查询图上框选局部区域，用裁剪后的图像进行检索。
-- 🖱️ **图片右键菜单**：放大预览、复制路径、在资源管理器中定位、下载原图。
-- 🎛️ **TOP-K 可调**：拖动滑杆设置返回的相似图片数量（0–200）（仅在`FAISS`快速搜索时适用）。
+### 1. 初始化数据库
 
----
-
-## 技术栈
-
-|     层     |                          技术                           |
-|:----------:|:-------------------------------------------------------:|
-|    后端    | FastAPI · SQLAlchemy(async) · SQLite · PyTorch · FAISS  |
-|  特征模型  |       VGG16（ImageNet 预训练）· OpenCLIP ViT-B-32       |
-|    前端    |      Electron · Vue 3 · Vue Router · electron-vite      |
-
----
-
-## 目录结构
-
-```
-ImageSearch/
-├── main.py                        # FastAPI 入口
-├── config/
-│   └── config.yml                 # 全局配置（权重路径/设备/数据库等）
-├── routers/
-│   └── retrieve.py                # API 路由层
-├── crud/
-│   ├── retrieve.py                # 核心业务：入库/缩略图/特征提取/搜索
-│   └── inquiry.py                 # 配置加载
-├── model/
-│   └── retrieve.py                # SQLAlchemy ORM 模型
-├── schema/
-│   ├── retrieve.py                # Pydantic 请求模型
-│   └── response.py                # 统一响应封装
-├── utils/
-│   ├── database_contrl.py         # 异步 engine/session
-│   ├── data_collection.py         # VGG 数据集 / FeatureStripping
-│   ├── vgg16_feature_extraction.py
-│   └── openclip_feature_extraction.py
-├── database/
-│   ├── initialize_database.sql    # 建表脚本
-│   └── image_search.db            # SQLite 数据库
-├── module/                        # 模型权重（被 .gitignore 忽略，需自行准备）
-│   ├── vgg16-397923af.pth
-│   └── open_clip_model.safetensors
-├── upload/                        # 上传的图片与缩略图（运行时生成）
-├── vector/                        # 特征向量 .npy（运行时生成）
-├── static/                        # 静态资源与文档配图
-└── frontend/                      # Electron + Vue 前端
-    └── src/
-        ├── main/                  # Electron 主进程
-        ├── preload/               # contextBridge 桥接
-        └── renderer/              # Vue 渲染进程
+```powershell
+python database/init_db.py
 ```
 
----
+只用 Python 标准库，不需要安装 `sqlite3` 命令行工具或后端依赖。默认创建 `database/image_search.db`，建立 `folders`、`images`、`imagefeatures`、`models` 四张表，并注册 `vgg16` 和 `openclip`。可重复运行，不会清空已有数据。若使用 `--db-path` 初始化其他文件，同时更新 `config/config.yml` 中的 `database.database_url`，确保后端连接到同一文件。
 
-## 环境要求
+### 2. 安装后端依赖
 
-- **Python 3.10+**（依赖 PyTorch，建议 3.10/3.11），当前环境**Python 3.11.11**
-- **Node.js 18+**（前端），当前环境**Node.js 22.17.1**
-- **CUDA（可选）**：有 NVIDIA GPU 可加速特征提取，无则自动回退 CPU，需要在config.yml文件中设置`device: cpu`
+以下两种方式任选其一：
 
----
+**NVIDIA GPU（CUDA 12.8 版 PyTorch，匹配仓库依赖）**
 
-## 快速开始
-
-### 1. 安装后端依赖
-
-- `clone`项目
-  
-  ```bash
-  # clone master分支
-  git clone -b master https://github.com/xixihaianxian/Image-Search.git
-  ```
-
-- 项目提供了对应的 `requirements.txt`，请按需安装（建议使用虚拟环境）：
-
-  ```bash
-  # 创建虚拟环境
-  conda create -n imagesearch python=3.11
-
-  # 激活环境
-  conda activate imagesearch
-
-  # 下载所需的库
-  pip install -r requirements.txt
-  ```
-
-  ```bash
-  # 查看cuda版本
-  nvidia-smi
-  ```
-
-  > `faiss-cpu` 可替换为 `faiss-gpu`（需匹配 CUDA 版本）。`torch`/`torchvision` 建议按官方指引安装对应 CUDA 版本。
-
-  [torch下载地址](https://pytorch.org/get-started/locally)，根据自身cuda版本下载对应的版本
-
-### 2. 准备模型权重
-
-`module/` 目录下的权重文件被 `.gitignore` 忽略，需自行准备两个文件：
-
-- `module/vgg16-397923af.pth` —— torchvision 的 VGG16 ImageNet 权重；[vgg16权重下载地址](https://download.pytorch.org/models/vgg16-397923af.pth)
-- `module/open_clip_model.safetensors` —— OpenCLIP `ViT-B-32` 的 `laion2B-s34B-b79K` 权重（对应配置项 `model_tag: laion/CLIP-ViT-B-32-laion2B-s34B-b79K`）。[laion/CLIP-ViT-B-32-laion2B-s34B-b79K参数下载地址](https://huggingface.co/laion/CLIP-ViT-B-32-laion2B-s34B-b79K)
-
-> VGG16 权重不放在本地时，可将 `config/config.yml` 中的 `weight_path` 置空，代码会回退为在线下载 `VGG16_Weights.IMAGENET1K_V1`。
-
-### 3. 初始化数据库
-
-表结构通过 SQL 脚本手动创建:
-
-```bash
-sqlite3 database/image_search.db < database/initialize_database.sql
+```powershell
+python -m pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cu128
 ```
 
-该脚本会创建 `folders`、`images`、`imagefeatures`、`models` 四张表，并预置 `vgg16`、`openclip` 两个模型记录。
+**仅使用 CPU**
 
-### 4. 启动后端
-
-```bash
-fastapi dev
+```powershell
+python -m pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cpu
+$requirements = Get-Content requirements.txt | Where-Object { $_ -and $_ -notmatch '^(torch|torchvision)==' }
+python -m pip install $requirements
 ```
 
-> 前端写死了后端地址 `http://127.0.0.1:8000`，请保持端口一致。
+`requirements.txt` 中锁定了 CUDA 版 PyTorch。安装 CPU 版后不要再直接执行 `pip install -r requirements.txt`。如果要选其他构建，请参考 [PyTorch 官方版本安装说明](https://pytorch.org/get-started/previous-versions/#v2110)。
 
-### 5. 启动前端
+### 3. 配置设备与模型权重
 
-```bash
+使用 [`config/config.yml`](config/config.yml)，也可参考 [`config/config.example.yaml`](config/config.example.yaml)。CPU 环境请明确设置 `device: cpu`；使用 CUDA 时设置 `device: cuda`。
+
+默认从 `module/` 读取权重，仓库不包含这些文件。可先只准备自己要使用的模型：
+
+| 模型 | 默认权重文件 | 配置项 |
+| --- | --- | --- |
+| VGG16（ImageNet） | [`module/vgg16-397923af.pth`](https://download.pytorch.org/models/vgg16-397923af.pth) | `weight_path` |
+| OpenCLIP ViT-B-32（LAION `laion2B-s34B-b79K`） | `module/open_clip_model.safetensors`（从[模型仓库](https://huggingface.co/laion/CLIP-ViT-B-32-laion2B-s34B-b79K)下载同名文件） | `open_clip_weight` |
+
+`database.database_url` 默认使用 `sqlite+aiosqlite:///./database/image_search.db`；`gallery_dir`、`vector_dir` 分别默认为 `upload` 和 `vector`。建议保留默认缩略图目录，因为后端通过 `/upload` 提供其中的文件。
+
+### 4. 启动后端和桌面端
+
+在项目根目录启动后端：
+
+```powershell
+python -m uvicorn main:app --host 127.0.0.1 --port 8000
+```
+
+另开一个终端，从项目根目录启动桌面端：
+
+```powershell
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
-开发模式启动后，首页会检测后端连通状态，绿色圆点表示已连接。
+桌面端默认连接 `http://127.0.0.1:8000`。首页连接指示灯变绿后即可进入工作台。后端用于本机访问，不要直接暴露到公网或不受信任的网络。
 
----
+## 使用方法
 
-## 配置说明（`config/config.yml`）
+1. 进入工作台，点击「目录」选择本地图库，等待缩略图生成后即可滚动浏览。
+2. 点击「选择图片」，在「方法」中选择 VGG16 或 OpenCLIP，再选择搜索模式：
+   - `slow`：逐个计算余弦相似度，返回排序后的结果。
+   - `swift`：用 FAISS `IndexFlatIP` 查询归一化向量。目前每次查询都会重建索引。
+3. 用 TOP 滑杆设置下次搜索最多返回多少张图片（0–200，设为 0 时不返回图片）。普通搜索和框选搜索都应用这个设置。点击「开始搜索」。首次使用某个模型时会先为图库生成特征，耗时取决于图片数量和设备。也可打开「框选」，拖出选区后用裁剪图搜索。
 
-| 配置项 | 说明 |
-|---|---|
-| `weight_path` | VGG16 权重路径 |
-| `device` | 计算设备，`cuda` 或 `cpu`（无 GPU 时自动回退 CPU） |
-| `image_extensions` | 支持的图片扩展名 |
-| `gallery_dir` | 上传图片存放目录 |
-| `thumbnail.size` | 缩略图最大尺寸（宽 × 高） |
-| `database` | 数据库连接与连接池配置 |
-| `page_size` | 图库分页每页数量 |
-| `vector_dir` | 特征向量存放目录 |
-| `open_clip_weight` / `model_tag` | OpenCLIP 权重路径与模型 tag |
+## 重建数据库或移动项目
 
----
+- **重建数据库**：先停止后端，需要保留旧记录时先备份。删除旧数据库后重新执行 `python database/init_db.py`，启动后端，在工作台重新选择图库并执行一次搜索。即使旧 `.npy` 文件还在，缺少数据库记录的特征也会重新生成；不必为了重建数据库而删除 `vector/`，也不需要删除原图。
+- **重命名或移动项目目录**：`imagefeatures.feature` 保存的是相对于 `vector_dir` 的路径，例如 `vgg16/1/子目录/photo.jpg.npy`。如果 `vector/` 随项目一起移动，原图库路径没变，就不需要修改这些特征记录。若继续使用旧数据库，首次通过工作台用相应模型搜索时，旧的绝对特征路径会随特征重新生成而更新。
+- `folders.folder_path` 和 `images.path` 仍保存原图库的本地路径。如果移动了图库本身（包括放在项目目录内的图库），请在工作台重新选择新路径。
 
-## 使用流程
+## 代码入口
 
-1. **进入工作台**：首页点击「进入工作台」。
-2. **选择图库目录**：右下角点击「目录」，选择本地图片目录，后端扫盘生成缩略图并入库。
-3. **选择查询图**：左侧点击「选择图片」，选中一张图片。
-4. **设置参数**：工具栏「方法」选 VGG16 或 OpenCLIP，「搜索」选 slow / swift，滑杆设置 TOP-K。
-5. **开始搜索**：点击「开始搜索」，右侧展示相似图片（含相似度百分比）。
-6. **框选搜索**（可选）：工具栏「框选」后在查询图上拖动框选局部区域，自动用裁剪图检索。
-
----
-
-## API 接口
-
-统一前缀 `/retrieve`，响应格式 `{ status, message, data }`。
-
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/retrieve/get/localImage` | 返回本地图片文件 |
-| POST | `/retrieve/upload/local/gallery` | 登记本地目录（扫盘 + 缩略图 + 入库） |
-| GET | `/retrieve/display/gallery` | 分页获取图库图片 |
-| GET | `/retrieve/select/target` | 登记选中的查询图 |
-| GET | `/retrieve/display/model` | 获取已注册的特征方法列表 |
-| POST | `/retrieve/generate/features` | 为图库批量提取特征向量 |
-| POST | `/retrieve/slow/search/images` | 全量相似度搜索 |
-| POST | `/retrieve/swift/search/images` | FAISS 快速搜索 |
-| POST | `/retrieve/anchor/box/image` | 框选图片搜索（multipart） |
-
----
-
-## 数据库设计
-
-- **folders**：已登记的本地目录（`folder_path` 唯一，`indicate` 作为缩略图子目录名）。
-- **images**：图片记录（绝对 `path`、`thumbnail_path`、`extension`）。
-- **imagefeatures**：特征向量 `.npy` 路径（`model` + `path` 唯一）。
-- **models**：注册的特征方法（预置 `vgg16`、`openclip`）。
-
-特征向量以 `.npy` 落盘，目录结构为 `vector/<model>/<folder_id>/<相对路径>.npy`。
-
----
-
-## 注意事项
-
-- 特征向量、上传图片、缩略图、模型权重均在 `.gitignore` 中被忽略，clone 后需重新准备权重并生成特征。
-- 首次搜索前需先 `generate/features` 为图库提取特征（前端「开始搜索」会自动先调用）。
-- `slow` 搜索为全量遍历，图库较大时耗时明显；`swift`（FAISS）每次搜索会重建索引，适合图库规模固定的场景。
+| 路径 | 用途 |
+| --- | --- |
+| [`database/init_db.py`](database/init_db.py)、[`database/initialize_database.sql`](database/initialize_database.sql) | 创建 SQLite 数据库和登记模型 |
+| [`main.py`](main.py)、[`routers/retrieve.py`](routers/retrieve.py) | FastAPI 入口和 `/retrieve` 接口；启动后可在 `/docs` 查看接口 |
+| [`crud/retrieve.py`](crud/retrieve.py) | 图库扫描、缩略图、特征入库和相似度搜索 |
+| [`frontend/`](frontend/) | Electron 主进程、IPC 桥接和 Vue 工作台 |

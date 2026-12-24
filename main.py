@@ -4,6 +4,7 @@ from fastapi import exceptions,status
 from schema import response as rp
 from fastapi.middleware.cors import CORSMiddleware
 from routers import retrieve
+from pathlib import Path
 
 app=FastAPI()
 
@@ -13,6 +14,7 @@ app.mount(
     name="static"
 )
 
+Path("upload").mkdir(exist_ok=True)
 app.mount(
     path="/upload",
     app=StaticFiles(directory="./upload"),

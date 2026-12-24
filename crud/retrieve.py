@@ -1,6 +1,7 @@
 from PIL import Image
 from crud import inquiry
 from pathlib import Path
+from heapq import nlargest
 from schema import retrieve as retrieve_schema
 from urllib.parse import quote
 from typing import List,Optional,Tuple,Dict
@@ -8,7 +9,8 @@ from loguru import logger
 from fastapi import UploadFile,File,status,HTTPException
 from starlette.concurrency import run_in_threadpool
 from model import retrieve as retrieve_model
-from sqlalchemy import select,text
+from sqlalchemy import select
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import SQLAlchemyError
 import os
@@ -17,11 +19,8 @@ from utils import vgg16_feature_extraction,data_collection,openclip_feature_extr
 from torch.utils import data
 import torch
 from torch.nn import functional as F
-import random
-from pathlib import Path
 import numpy as np
 import faiss
-from collections import defaultdict
 
 async def fetch_image_from_folder(folder:str,config_path:Optional[str])->List[retrieve_schema.ImageInfo]:
     """
@@ -323,213 +322,111 @@ async def folder_id_to_path(folder_id:int,db:AsyncSession)->str:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,detail="Folder missing {folder_id}")
     return folder_path
 
-# 获取目录中所有的图片
-async def fetch_image_collection(folder_id:int,db:AsyncSession):
-    stmt=select(
-        retrieve_model.Images.path
-    ).where(
-        retrieve_model.Images.folder_id == folder_id
-    )
-    result=await db.execute(stmt)
-    image_collection=result.scalars().all()
-    return image_collection
+def _vector_root(config: dict) -> Path:
+    return Path(__file__).resolve().parent.parent / config["vector_dir"]
 
-async def insert_dat_(dataset:List,db:AsyncSession):
+
+def _feature_key(image_path: str, folder_path: str, method: str, folder_id: int) -> str:
+    relative_image_path = os.path.relpath(image_path, folder_path)
+    return (Path(method) / str(folder_id) / f"{relative_image_path}.npy").as_posix()
+
+
+def _save_feature(vector: np.ndarray, image_path: str, feature_key: str,
+                  method: str, vector_root: Path) -> dict:
+    save_path = vector_root / feature_key
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    np.save(save_path, vector)
+    return {"model": method, "path": image_path, "feature": feature_key}
+
+
+async def _save_feature_records(records: List[dict], db: AsyncSession):
+    if not records:
+        return
+    table = retrieve_model.ImageFeatures.__table__
+    statement = insert(table)
+    statement = statement.on_conflict_do_update(
+        index_elements=[table.c.model, table.c.path],
+        set_={"feature": statement.excluded.feature},
+    )
     try:
-        db.add_all(dataset)
+        await db.execute(statement, records)
         await db.commit()
-    except Exception as e:
+    except SQLAlchemyError:
         await db.rollback()
-        logger.error(f"Insert data error !")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,detail=f"Insert data error !")
+        logger.exception("Failed to save image feature records")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                            detail="Failed to save image feature records") from None
 
-# 保存vgg16特征向量
-async def vgg16_image_feature_vector(image_path:str,config_file:str,db:AsyncSession):
-    """
-    将vgg16模型获取的特征向量存放到目录中，目录格式如下：
-    |- vector # 根目录
-      |- model # 获取特征向量的模型名称
-        |- folder_id # image_path对应的目录的id
-          |- image_name.npy # 存放的特长向量
-          |- ...
 
-    Args:
-        image_path: 随机一张集合里面的图片
-        config_file: 配置文件路径
-        db: 数据库
-    """
-    # 登录配置文件
-    config=inquiry.load_config(config_file=config_file)
-    # 存放需要插入的数据
-    images_feature=list()
-    # 获取特征向量存放的目录
-    vector_dir=config["vector_dir"]
-    # 特征向量存放目录下的模型目录
-    model_dir="vgg16"
-    feature_extract = vgg16_feature_extraction.Vgg16FeatureExtractor(config_path=config_file)
-    # 设备选择
-    device = feature_extract.device
-    random_image_path=image_path
-    folder_id=await image_path_to_folder_id(image_path=random_image_path,db=db)
-    # 获取image_collection
-    image_collection=await fetch_image_collection(folder_id=folder_id,db=db)
-    # 目录路径构建
-    folder_path=await folder_id_to_path(folder_id=folder_id,db=db)
-    base_dir=Path(__file__).parent.parent
-    save_dir=base_dir.joinpath(vector_dir,model_dir,f"{folder_id}")
-    images_to_process=await _select_update_or_insert(save_dir=save_dir,images=image_collection,folder=folder_path)
-    if not images_to_process:
-        logger.info(f"No need to update and no need to insert")
+async def _images_needing_features(image_path: str, method: str, vector_root: Path,
+                                   db: AsyncSession) -> Dict[str, str]:
+    folder_id = await image_path_to_folder_id(image_path=image_path, db=db)
+    folder_path = await folder_id_to_path(folder_id=folder_id, db=db)
+    images = retrieve_model.Images
+    features = retrieve_model.ImageFeatures
+    result = await db.execute(
+        select(images.path, features.feature)
+        .outerjoin(features, (features.path == images.path) & (features.model == method))
+        .where(images.folder_id == folder_id)
+    )
+    pending = {}
+    for path, cached_key in result:
+        feature_key = _feature_key(path, folder_path, method, folder_id)
+        # A file alone is not a valid cache hit: the DB may have been rebuilt.
+        if cached_key != feature_key or not (vector_root / feature_key).is_file():
+            pending[path] = feature_key
+    return pending
+
+
+async def vgg16_image_feature_vector(image_path: str, config_file: str, db: AsyncSession):
+    config = inquiry.load_config(config_file=config_file)
+    vector_root = _vector_root(config)
+    method = "vgg16"
+    pending = await _images_needing_features(image_path, method, vector_root, db)
+    if not pending:
         return
-    image_collection_dateset = data_collection.VggDataset(image_collection=images_to_process, need_transform=True)
-    # 获取target的张量
-    # target_dataset=data_collection.VggDataset(image_collection=[target_image],need_transform=True)
-    # target_date=target_dataset[0][1]
-    # target_date=target_date.unsqueeze(dim=0)
-    # 模型登录
-    vgg16=feature_extract.load_vgg16()
-    module=data_collection.FeatureStripping(base_model=vgg16)
-    # 转化为测试模式
+
+    extractor = vgg16_feature_extraction.Vgg16FeatureExtractor(config_path=config_file)
+    device = extractor.device
+    module = data_collection.FeatureStripping(base_model=extractor.load_vgg16()).to(device)
     module.eval()
-    # 获取target的特征矩阵
-    # with torch.no_grad():
-    #     target_feature_vector=module(target_date)
-    #     target_feature_vector=F.normalize(target_feature_vector,dim=1,p=2).squeeze(0)
-    path_vector=list()
-    image_collection_dataloader=data.DataLoader(
-        dataset=image_collection_dateset,
-        batch_size=16,
-        num_workers=2,
-    )
-    for image_paths, images in image_collection_dataloader:
-        images=images.to(device=device)
-        module=module.to(device=device)
-        with (torch.no_grad()):
-            feature_vectors=module(images)
-            for image_path,vector in zip(image_paths,feature_vectors):
-                # similarity=vgg16_feature_extraction.cosine_similarity(target=target_feature_vector,feature=vector)
-                path_vector.append((image_path,vector.cpu().numpy()))
-    # path_similarity=sorted(path_similarity,key=lambda item:path_similarity[item],reverse=True)
-    for item in path_vector:
-        relative_path = os.path.relpath(item[0],folder_path)
-        vector=item[1]
-        # 修改npy命名方法，***.npy->***.jpg.npy
-        # file_name=os.path.splitext(relative_path)[0]+".npy"
-        file_name=relative_path+".npy"
-        save_path=save_dir.joinpath(file_name)
-        save_path.parent.mkdir(parents=True,exist_ok=True)
-        np.save(file=save_path,arr=vector)
-        images_feature.append(
-            retrieve_model.ImageFeatures(
-                model="vgg16",
-                path=item[0],
-                feature=str(save_path)
-            )
-        )
-    # 保存feature数据
-    await insert_dat_(dataset=images_feature,db=db)
+    dataset = data_collection.VggDataset(image_collection=list(pending), need_transform=True)
+    dataloader = data.DataLoader(dataset=dataset, batch_size=16, num_workers=2)
+    for image_paths, images in dataloader:
+        with torch.no_grad():
+            vectors = module(images.to(device)).cpu().numpy()
+        records = [
+            _save_feature(vector, path, pending[path], method, vector_root)
+            for path, vector in zip(image_paths, vectors)
+        ]
+        await _save_feature_records(records, db)
 
-async def batch_insert_feature(image_features:torch.Tensor,image_paths:List,folder_path:str,save_dir:Path):
-    feature_collection=list()
-    if image_features.dim()<2:
-        logger.error(f"Incorrect feature data dimension!")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,detail=f"Incorrect feature data dimension!")
-    # 判断特征向量长度和路径长度是否一致
-    if image_features.size(0)!=len(image_paths):
-        logger.error(f"The number of features doesn't equal the number of paths")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,detail=f"The number of features doesn't equal the number of paths")
-    for image_feature, image_path in zip(image_features, image_paths):
-        # 分离计算图+cpu+numpy
-        image_feature=image_feature.detach().cpu().numpy()
-        relative_path = os.path.relpath(image_path, folder_path)
-        relative_path = relative_path+".npy"
-        save_path=save_dir.joinpath(relative_path)
-        # 保证父目录存在
-        save_path.parent.mkdir(parents=True,exist_ok=True)
-        # 保存特征向量
-        np.save(file=save_path,arr=image_feature)
-        feature_collection.append(
-            retrieve_model.ImageFeatures(
-                model="openclip",
-                path=image_path,
-                feature=str(save_path)
-            )
-        )
-    return feature_collection
 
-async def _select_update_or_insert(save_dir:Path,images:List[str],folder:str)->List[str]:
-    """目录不存在，表示数据从未插入过，直接全部插入
-    Args:
-        save_dir: 保存特征向量的目录
-        images: 图片路径列表
-        folder: 图片目录
-    Returns:
-        过滤之后的目录
-    """
-    # update or insert
-    if not save_dir.exists():
-        save_dir.mkdir(parents=True)
-        images_to_process=images
-    else:
-        # 获取已经存在的图片
-        existing_files = set()
-        for file_npy in save_dir.rglob("*.npy"):
-            # file_npy save dir/***/**.jpg.npy
-            relative_name = file_npy.relative_to(save_dir) # relative_name: ***/**.jpg.npy
-            relative_name = relative_name.with_suffix("") # relative_name: ***/**.jpg
-            existing_files.add(str(relative_name)) # existing_files: [***/**.jpg,...]
-        images_to_process = list()
-        # 判断是否有需要更新的文件
-        for image_path in images:
-            # image_path: folder/***/**.jpg
-            relative_path=os.path.relpath(image_path,folder) # relative_path: ***/**.jpg
-            # relative_name=os.path.splitext(relative_path)[0]
-            if relative_path not in existing_files:
-                images_to_process.append(image_path)
-    return images_to_process
-
-# 使用clip获取特征向量
-async def openclip_image_feature_vector(image_path:str,config_file:str,db:AsyncSession):
-    config=inquiry.load_config(config_file=config_file)
-    # 获取图片列表
-    folder_id = await image_path_to_folder_id(image_path=image_path,db=db)
-    folder_path=await folder_id_to_path(folder_id=folder_id,db=db)
-    images = await fetch_image_collection(folder_id=folder_id,db=db)
-    # 登录模型
-    clip_model=openclip_feature_extraction.ClipModel(config=config)
-    # 设备
-    device=clip_model.device
-    model,preprocess=clip_model.load_clip_model()
-    model.eval()
-    model=model.to(device=device)
-    # 特征向量目录
-    vector_dir_name=config["vector_dir"]
-    vector_dir=Path(__file__).parent.parent.joinpath(vector_dir_name,"openclip",str(folder_id))
-    # 获取需要获取特征向量的图片
-    images=await _select_update_or_insert(
-        save_dir=vector_dir,
-        images=images,
-        folder=folder_path,
-    )
-    # 返回images为空表示不需要任何的更新
-    if not images:
-        logger.info(f"No need to update and no need to insert")
+async def openclip_image_feature_vector(image_path: str, config_file: str, db: AsyncSession):
+    config = inquiry.load_config(config_file=config_file)
+    vector_root = _vector_root(config)
+    method = "openclip"
+    pending = await _images_needing_features(image_path, method, vector_root, db)
+    if not pending:
         return
-    # 获取dataset
-    images_dataset = openclip_feature_extraction.ClipDataset(images=images,transform=preprocess)
-    images_dataloader = data.DataLoader(dataset=images_dataset,batch_size=16,num_workers=2)
-    with torch.no_grad(), torch.autocast(device_type=device.type):
-        for images, image_paths in images_dataloader:
-            images=images.to(device=device)
-            image_features=model.encode_image(images)
-            image_features=F.normalize(input=image_features,dim=-1,p=2)
-            feature_collection=await batch_insert_feature(
-                image_features=image_features,
-                image_paths=image_paths,
-                folder_path=folder_path,
-                save_dir=vector_dir,
-            )
-            await insert_dat_(dataset=feature_collection,db=db)
+
+    clip_model = openclip_feature_extraction.ClipModel(config=config)
+    device = clip_model.device
+    model, preprocess = clip_model.load_clip_model()
+    model.eval()
+    model = model.to(device)
+    dataset = openclip_feature_extraction.ClipDataset(images=list(pending), transform=preprocess)
+    dataloader = data.DataLoader(dataset=dataset, batch_size=16, num_workers=2)
+    for images, image_paths in dataloader:
+        with torch.no_grad(), torch.autocast(device_type=device.type):
+            features = F.normalize(model.encode_image(images.to(device)), dim=-1, p=2)
+            vectors = features.float().cpu().numpy()
+        records = [
+            _save_feature(vector, path, pending[path], method, vector_root)
+            for path, vector in zip(image_paths, vectors)
+        ]
+        await _save_feature_records(records, db)
+
 
 async def feature_by_image_path_form_vgg16(image_path:str,config_file:str)->np.ndarray:
     """
@@ -581,153 +478,78 @@ async def feature_by_image_path_from_openclip(image_path:str,config)->np.ndarray
     image_feature=image_feature.squeeze(dim=0).cpu().numpy()
     return image_feature
 
-# 效率低的搜索方法
-async def slow_search_images(target_image:str,image_path:str,config_file:str,db:AsyncSession,method:str):
-    config=inquiry.load_config(config_file=config_file)
-    vector_dir=config["vector_dir"]
-    folder_id=await image_path_to_folder_id(image_path=image_path,db=db)
-    base_dir=Path(__file__).parent.parent
-    save_dir=base_dir.joinpath(vector_dir,method,f"{folder_id}")
-    if method=="vgg16":
-        target_feature=await feature_by_image_path_form_vgg16(image_path=target_image,config_file=config_file)
-    elif method=="openclip":
-        target_feature=await feature_by_image_path_from_openclip(image_path=target_image, config=config)
-    else:
-        logger.error(f"The functionality for this model has not yet been implemented.")
-        raise Exception(f"The functionality for this model has not yet been implemented.") from None
-    file_and_feature=list()
-    for item in save_dir.rglob("*.npy"):
-        file_and_feature.append(
-            (
-                item, # 特征向量路径
-                np.load(file=item)
-            )
-        )
-    file_and_similarity=list(
-        map(
-            lambda item: (item[0], vgg16_feature_extraction.array_cosine_similarity(target_feature, item[1])),
-            file_and_feature,
-        )
+async def _load_gallery_features(image_path: str, method: str, vector_root: Path, db: AsyncSession):
+    folder_id = await image_path_to_folder_id(image_path=image_path, db=db)
+    images = retrieve_model.Images
+    features = retrieve_model.ImageFeatures
+    result = await db.execute(
+        select(features.feature, images.path, images.thumbnail_path, images.name, images.extension)
+        .join_from(features, images, images.path == features.path)
+        .where(features.model == method, images.folder_id == folder_id)
     )
-    file_and_similarity_sort=sorted(file_and_similarity, key=lambda item: item[1], reverse=True)
-    stmt=(select(
-        retrieve_model.ImageFeatures.feature,
-        retrieve_model.Images.path,
-        retrieve_model.Images.thumbnail_path,
-        retrieve_model.Images.name,
-        retrieve_model.Images.extension, # 扩展名
-    ).join(
-        retrieve_model.ImageFeatures,
-        retrieve_model.Images.path == retrieve_model.ImageFeatures.path,
-    ).where(
-        retrieve_model.ImageFeatures.feature.in_(
-            list(
-                map(lambda item: str(item[0]),file_and_similarity_sort),
-            )
-        )
-    ))
-    result=await db.execute(stmt)
-    paths=result.all()
-    path_map = {
-        feature: (image_path, thumbnail_path, name, extension)
-        for feature, image_path, thumbnail_path, name, extension in paths
-    }
-    result=list()
-    for feature_file, similarity in file_and_similarity_sort:
-        image_path, thumbnail_path, name, extension = path_map.get(str(feature_file), (None, None,None, None))
-        if image_path is None:
+    candidates = []
+    for key, path, thumbnail, name, extension in result:
+        relative_path = Path(key)
+        # Skip legacy absolute paths. Feature generation refreshes those records.
+        if relative_path.anchor or ".." in relative_path.parts:
             continue
-        result.append(
-            {
-                "feature":str(feature_file),
-                "thumbnail":thumbnail_path,
-                "image":image_path,
-                "name":name,
-                "extension":extension,
-                "similarity":similarity,
-            }
-        )
-    return result
+        feature_file = vector_root / relative_path
+        if not feature_file.is_file():
+            continue
+        candidates.append(({
+            "feature": key,
+            "thumbnail": thumbnail,
+            "image": path,
+            "name": name,
+            "extension": extension,
+        }, np.load(feature_file)))
+    return candidates
 
-# FAISS快速查找
-async def swift_search_images(target_image:str,image_path:str,config_file:str,db:AsyncSession,method:str,top:int):
-    config=inquiry.load_config(config_file=config_file)
-    vector_dir=config["vector_dir"]
-    folder_id = await image_path_to_folder_id(image_path=image_path,db=db)
-    # folder = await folder_id_to_path(folder_id=folder_id,db=db)
-    root_dir=Path(__file__).parent.parent
-    save_dir=root_dir.joinpath(vector_dir,method,f"{folder_id}")
-    if method=="vgg16":
-        target_feature=await feature_by_image_path_form_vgg16(image_path=target_image,config_file=config_file)
-    elif method=="openclip":
-        target_feature=await feature_by_image_path_from_openclip(image_path=target_image,config=config)
-    else:
-        logger.error(f"The functionality for this model has not yet been implemented.")
-        raise Exception(f"The functionality for this model has not yet been implemented.") from None
-    # (512,)->(1,512)
-    target_feature=np.expand_dims(target_feature,axis=0)
-    paths_features=list()
-    for item in save_dir.rglob("*.npy"):
-        paths_features.append(
-            (
-                item,
-                np.load(file=item)
-            )
-        )
-    paths,features=map(list, zip(*paths_features)) if paths_features else ([],[])
-    features=np.stack(features,axis=0)
-    dimension=features.shape[-1]
-    vector_database=faiss.IndexFlatIP(dimension)
-    vector_database.add(features)
-    logger.info(f"The number of eigenvectors is {vector_database.ntotal}!")
-    if top>vector_database.ntotal:
-        logger.warning(f"Selected {top} top images, and the total number of images is {vector_database.ntotal}.")
-        top=vector_database.ntotal
-    similarity, indices = vector_database.search(target_feature, k=top)
-    paths=[paths[index] for index in indices[0]]
-    # 获取对应方相似度
-    similarity=similarity[0]
-    # 路径和相似度配对成字典（特征向量路径：相似度）
-    paths_similarity=list(zip(paths,similarity))
-    # 根据相似度排序(faiss已排序)
-    # paths_similarity=sorted(paths_similarity,key=lambda item: item[1], reverse=True)
-    stmt=select(
-        retrieve_model.ImageFeatures.feature,
-        retrieve_model.Images.path,
-        retrieve_model.Images.thumbnail_path,
-        retrieve_model.Images.name,
-        retrieve_model.Images.extension,
-    ).join(
-        retrieve_model.ImageFeatures,
-        retrieve_model.Images.path == retrieve_model.ImageFeatures.path,
-    ).where(
-        retrieve_model.ImageFeatures.feature.in_(
-            list(
-                map(lambda item: str(item[0]),paths_similarity)
-            )
-        )
+
+async def _query_vector(target_image: str, method: str, config_file: str, config: dict) -> np.ndarray:
+    if method == "vgg16":
+        return await feature_by_image_path_form_vgg16(image_path=target_image, config_file=config_file)
+    if method == "openclip":
+        return await feature_by_image_path_from_openclip(image_path=target_image, config=config)
+    raise ValueError(f"Unsupported method: {method}")
+
+
+# Full cosine search.
+async def slow_search_images(target_image: str, image_path: str, config_file: str,
+                             db: AsyncSession, method: str, top: int):
+    if top <= 0:
+        return []
+    config = inquiry.load_config(config_file=config_file)
+    candidates = await _load_gallery_features(image_path, method, _vector_root(config), db)
+    if not candidates:
+        return []
+    target = await _query_vector(target_image, method, config_file, config)
+    results = (
+        {**image, "similarity": vgg16_feature_extraction.array_cosine_similarity(target, vector)}
+        for image, vector in candidates
     )
-    result=await db.execute(statement=stmt)
-    images_information=result.all()
-    path_map=defaultdict()
-    for feature, path, thumbnail, name, extension in images_information:
-        path_map[feature]=(
-            path,thumbnail,name,extension
-        )
-    result=list()
-    for path, similarity in paths_similarity:
-        image_path,thumbnail,name,extension = path_map.get(str(path),(None,None,None,None))
-        result.append(
-            {
-                "feature": str(path),
-                "thumbnail": thumbnail,
-                "image": image_path,
-                "name": name,
-                "extension": extension,
-                "similarity": float(similarity),
-            }
-        )
-    return result
+    return nlargest(min(top, len(candidates)), results, key=lambda item: item["similarity"])
+
+
+# FAISS exact inner-product search over normalized vectors.
+async def swift_search_images(target_image: str, image_path: str, config_file: str,
+                              db: AsyncSession, method: str, top: int):
+    if top <= 0:
+        return []
+    config = inquiry.load_config(config_file=config_file)
+    candidates = await _load_gallery_features(image_path, method, _vector_root(config), db)
+    if not candidates:
+        return []
+    target = await _query_vector(target_image, method, config_file, config)
+    images, vectors = zip(*candidates)
+    vectors = np.stack(vectors)
+    index = faiss.IndexFlatIP(vectors.shape[-1])
+    index.add(vectors)
+    scores, indices = index.search(target[None, :], k=min(top, index.ntotal))
+    return [
+        {**images[i], "similarity": float(score)}
+        for i, score in zip(indices[0], scores[0])
+    ]
 
 # 获取模型
 async def fetch_models(db:AsyncSession):

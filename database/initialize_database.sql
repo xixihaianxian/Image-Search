@@ -1,5 +1,8 @@
+PRAGMA foreign_keys = ON;
+BEGIN;
+
 -- folder table
-create table folders(
+create table if not exists folders(
     id integer primary key ,
     folder_path varchar(300) not null unique ,
     name varchar(100) not null,
@@ -8,7 +11,7 @@ create table folders(
 );
 
 -- image table
-create table images(
+create table if not exists images(
     id integer primary key ,
     folder_id integer not null ,
     -- 原始图片地址
@@ -24,17 +27,16 @@ create table images(
     constraint folders_images_folder_id foreign key (folder_id) references folders(id) on delete cascade on update cascade
 );
 -- images name index
-create index index_name on images(name);
+create index if not exists index_name on images(name);
 -- images folder id index
-create index index_folder_index on images(folder_id);
-
-PRAGMA foreign_keys = ON;
+create index if not exists index_folder_index on images(folder_id);
 
 -- imagefeatures table
 create table if not exists imagefeatures(
     id integer primary key ,
     model varchar(200) not null ,
     path varchar(300) not null  ,
+    -- Path relative to vector_dir, stored with / separators.
     feature varchar(300) not null unique,
     constraint images_imagefeatures_path foreign key (path) references images(path) on update cascade on delete cascade,
     constraint model_path_unique unique (model,path)
@@ -46,6 +48,7 @@ create table if not exists models(
     model varchar(200) not null unique
 );
 
-insert into models(model) values ('vgg16');
+insert into models(model) values ('vgg16'), ('openclip')
+on conflict(model) do nothing;
 
-insert into models(model) values ('openclip');
+COMMIT;

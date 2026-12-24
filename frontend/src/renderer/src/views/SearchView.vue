@@ -15,8 +15,8 @@ const featureMethodsError = ref('')
 
 // ---------- 搜索方式 ----------
 const searchModes = [
-  { id: 'slow', name: 'slow', description: '当前可用 · 全量相似度搜索' },
-  { id: 'swift', name: 'swift', description: '暂未接入 · FAISS 快速搜索' },
+  { id: 'slow', name: 'slow', description: '全量计算余弦相似度' },
+  { id: 'swift', name: 'swift', description: 'FAISS 快速搜索' },
 ]
 const selectedSearchMode = ref('slow')
 const searchMenuOpen = ref(false)
@@ -122,10 +122,12 @@ async function uploadSelectedBox() {
     if (!galleryImagePath) throw new Error('请先选择图片库目录')
     formData.append('anchor', blob, 'anchor.png')
     formData.append('method', selectedFeatureMethod.value)
-    formData.append('top', String(searchTop.value))
+    const top = searchTop.value
+    formData.append('top', String(top))
     formData.append('image_path', galleryImagePath)
     formData.append('search_model', selectedSearchMode.value)
     const results = await uploadAnchorBox(formData)
+    searchedTop.value = top
     searchError.value = ''
     searchResults.value = results.map(item => ({
       name: item.name || item.image?.split(/[\\/]/).pop() || '图片',
@@ -134,11 +136,7 @@ async function uploadSelectedBox() {
       url: resolveImageUrl(item.thumbnail),
       similarity: item.similarity,
     }))
-    if (!searchResults.value.length) {
-      showToast('框选请求成功，但后端没有返回搜索结果')
-    } else {
-      showToast(`已找到 ${searchResults.value.length} 张相似图片`)
-    }
+    showToast(`已找到 ${searchResults.value.length} 张相似图片`)
   } catch (error) {
     showToast(error instanceof Error ? error.message : String(error))
   } finally {
@@ -392,6 +390,7 @@ async function ctxDownload() {
 
 // ---------- 开始搜索 ----------
 const searchResults = ref([])
+const searchedTop = ref(null)
 const searchLoading = ref(false)
 const searchError = ref('')
 let searchRequestId = 0
@@ -422,6 +421,7 @@ async function cancelSearch() {
   searchResults.value = []
   searchError.value = ''
   searchLoading.value = false
+  searchedTop.value = null
   clearQueryImage()
   await restoreGalleryFirstPage()
 }
@@ -442,15 +442,21 @@ async function startSearch() {
     method: selectedFeatureMethod.value,
     top: searchTop.value,
   }
+  const searchMode = selectedSearchMode.value
   const requestId = ++searchRequestId
+  searchedTop.value = payload.top
   searchLoading.value = true
   searchError.value = ''
   searchResults.value = []
   try {
-    await generateFeatures(payload)
-    const results = selectedSearchMode.value === 'swift'
-      ? await swiftSearchImages(payload)
-      : await slowSearchImages(payload)
+    let results = []
+    if (payload.top > 0) {
+      await generateFeatures(payload)
+      if (requestId !== searchRequestId) return
+      results = searchMode === 'swift'
+        ? await swiftSearchImages(payload)
+        : await slowSearchImages(payload)
+    }
     if (requestId !== searchRequestId) return
     searchResults.value = results.map(item => ({
       name: item.name || item.image?.split(/[\\/]/).pop() || '图片',
@@ -521,6 +527,11 @@ async function selectDirectory() {
     await uploadLocalGallery(folderPath)
     // 2. 请求第 1 页数据展示
     const images = await displayGallery(folderPath, 1)
+    searchRequestId += 1
+    searchedTop.value = null
+    searchResults.value = []
+    searchError.value = ''
+    searchLoading.value = false
     galleryFolder.value = folderPath
     galleryPage.value = 1
     hasMore.value = images.length > 0
@@ -715,7 +726,7 @@ function onGridScroll(event) {
             <p class="panel-heading__eyebrow">QUERY IMAGE</p>
             <h2>从一张图片开始</h2>
           </div>
-          <label class="top-control" title="设置返回结果数量">
+          <label class="top-control" title="设置下次搜索最多返回多少张图片">
             <span class="top-control__label">TOP</span>
             <input
               v-model.number="searchTop"
@@ -803,14 +814,14 @@ function onGridScroll(event) {
       <!-- 右：检索结果 -->
       <section class="panel-col panel-col--results">
         <div class="card result-card">
-          <div v-if="searchResults.length || galleryImages.length" class="result-card__heading">
+          <div v-if="searchedTop !== null || galleryImages.length" class="result-card__heading">
             <div>
-              <p class="result-card__eyebrow">{{ searchResults.length ? 'SEARCH RESULTS' : 'COLLECTION' }}</p>
-              <h2>{{ searchResults.length ? '相似图片' : '图库预览' }}</h2>
+              <p class="result-card__eyebrow">{{ searchedTop !== null ? 'SEARCH RESULTS' : 'COLLECTION' }}</p>
+              <h2>{{ searchedTop !== null ? '相似图片' : '图库预览' }}</h2>
             </div>
             <div class="result-card__actions">
-              <button v-if="searchResults.length || searchLoading || searchError" class="result-card__cancel" type="button" @click="cancelSearch">取 消</button>
-              <span class="result-card__count">共 {{ searchResults.length || galleryImages.length }} 张</span>
+              <button v-if="searchedTop !== null" class="result-card__cancel" type="button" @click="cancelSearch">取 消</button>
+              <span class="result-card__count">共 {{ searchedTop !== null ? searchResults.length : galleryImages.length }} 张</span>
             </div>
           </div>
 
@@ -831,6 +842,10 @@ function onGridScroll(event) {
                 <small>{{ item.extension }} · {{ (item.similarity * 100).toFixed(1) }}%</small>
               </figcaption>
             </figure>
+          </div>
+
+          <div v-else-if="searchedTop !== null" class="card-empty">
+            <p>{{ searchedTop === 0 ? 'TOP 为 0，不显示搜索结果。调高后重新搜索。' : '未找到相似图片。' }}</p>
           </div>
 
           <!-- 图库网格 -->
