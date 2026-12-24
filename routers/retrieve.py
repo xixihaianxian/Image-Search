@@ -146,6 +146,8 @@ async def swift_search_images(image_collection:schema_retrieve.ImageCollection,d
 
 
 async def run_search(image_collection, db, *, swift, uploaded_target=None):
+    if image_collection.top == 0:
+        return search_response([])
     target_image=str(uploaded_target or server_path(image_collection.target_image))
     method=image_collection.method.lower()
     models=await crud_retrieve.fetch_models(db=db)
@@ -155,13 +157,12 @@ async def run_search(image_collection, db, *, swift, uploaded_target=None):
     image_path=str(server_path(image_collection.image_path))
     config_file=Path(__file__).parent.parent.joinpath("config","config.yml")
     search = crud_retrieve.swift_search_images if swift else crud_retrieve.slow_search_images
-    options = {"top": image_collection.top} if swift else {}
     result = await search(target_image=target_image, image_path=image_path, method=method,
-                          db=db, config_file=config_file, **options)
+                          db=db, config_file=config_file, top=image_collection.top)
     return search_response(result)
 
 @router.post("/anchor/box/image")
-async def anchor_box_image(anchor:UploadFile=File(...),method:str=Form(...),top:int=Form(...),image_path:str=Form(...),search_model:str=Form(...),db:AsyncSession=Depends(database_contrl.get_db)):
+async def anchor_box_image(anchor:UploadFile=File(...),method:str=Form(...),top:int=Form(..., ge=0, le=schema_retrieve.MAX_SEARCH_TOP),image_path:str=Form(...),search_model:str=Form(...),db:AsyncSession=Depends(database_contrl.get_db)):
     search_model=search_model.lower()
     if search_model not in {"slow", "swift"}:
         raise HTTPException(status_code=400, detail=f"Unsupported search model: {search_model}")
@@ -171,6 +172,8 @@ async def anchor_box_image(anchor:UploadFile=File(...),method:str=Form(...),top:
         top=top,
         method=method,
     )
+    if top == 0:
+        return search_response([])
     with TemporaryDirectory(prefix="imagesearch-query-") as temp_dir:
         anchor_path=Path(temp_dir) / "query-image"
         with anchor_path.open("wb") as target:

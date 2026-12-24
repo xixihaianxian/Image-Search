@@ -16,7 +16,7 @@ const featureMethodsError = ref('')
 // ---------- 搜索方式 ----------
 const searchModes = [
   { id: 'slow', name: 'slow', description: '当前可用 · 全量相似度搜索' },
-  { id: 'swift', name: 'swift', description: '暂未接入 · FAISS 快速搜索' },
+  { id: 'swift', name: 'swift', description: 'FAISS 快速搜索' },
 ]
 const selectedSearchMode = ref('slow')
 const searchMenuOpen = ref(false)
@@ -86,6 +86,12 @@ async function uploadSelectedBox() {
   const img = boxImageEl.value
   const selection = boxSelection.value
   if (!img || !selection || !queryImage.value) return
+  if (searchTop.value === 0) {
+    searchError.value = ''
+    searchResults.value = []
+    searchCompleted.value = true
+    return
+  }
   boxUploading.value = true
   try {
     let sourceBlob
@@ -121,6 +127,7 @@ async function uploadSelectedBox() {
     if (!galleryImagePath) throw new Error('请先选择图片库目录')
     const results = await searchUploadedImage(blob, galleryImagePath)
     searchError.value = ''
+    searchCompleted.value = true
     searchResults.value = results.map(item => ({
       name: item.name || item.image?.split(/[\\/]/).pop() || '图片',
       extension: item.extension || '',
@@ -386,6 +393,7 @@ async function ctxDownload() {
 
 // ---------- 开始搜索 ----------
 const searchResults = ref([])
+const searchCompleted = ref(false)
 const searchLoading = ref(false)
 const searchError = ref('')
 let searchRequestId = 0
@@ -413,6 +421,7 @@ async function restoreGalleryFirstPage() {
 
 async function cancelSearch() {
   searchRequestId += 1
+  searchCompleted.value = false
   searchResults.value = []
   searchError.value = ''
   searchLoading.value = false
@@ -421,6 +430,7 @@ async function cancelSearch() {
 }
 
 function searchUploadedImage(image, galleryImagePath) {
+  if (searchTop.value === 0) return Promise.resolve([])
   const formData = new FormData()
   formData.append('anchor', image, 'query-image')
   formData.append('method', selectedFeatureMethod.value)
@@ -448,12 +458,15 @@ async function startSearch() {
   }
   const requestId = ++searchRequestId
   searchLoading.value = true
+  searchCompleted.value = false
   searchError.value = ''
   searchResults.value = []
   try {
     const imageFile = queryImage.value.file
     let results
-    if (imageFile) {
+    if (payload.top === 0) {
+      results = []
+    } else if (imageFile) {
       // The selected query image may live outside the Docker gallery mount.
       results = await searchUploadedImage(imageFile, payload.imagePath)
     } else {
@@ -463,6 +476,7 @@ async function startSearch() {
         : await slowSearchImages(payload)
     }
     if (requestId !== searchRequestId) return
+    searchCompleted.value = true
     searchResults.value = results.map(item => ({
       name: item.name || item.image?.split(/[\\/]/).pop() || '图片',
       extension: item.extension || '',
@@ -533,6 +547,8 @@ async function selectDirectory() {
     // 2. 请求第 1 页数据展示
     const images = await displayGallery(folderPath, 1)
     galleryFolder.value = folderPath
+    searchCompleted.value = false
+    searchResults.value = []
     galleryPage.value = 1
     hasMore.value = images.length > 0
     galleryImages.value = images.map(item => ({
@@ -814,14 +830,14 @@ function onGridScroll(event) {
       <!-- 右：检索结果 -->
       <section class="panel-col panel-col--results">
         <div class="card result-card">
-          <div v-if="searchResults.length || galleryImages.length" class="result-card__heading">
+          <div v-if="searchCompleted || galleryImages.length" class="result-card__heading">
             <div>
-              <p class="result-card__eyebrow">{{ searchResults.length ? 'SEARCH RESULTS' : 'COLLECTION' }}</p>
-              <h2>{{ searchResults.length ? '相似图片' : '图库预览' }}</h2>
+              <p class="result-card__eyebrow">{{ searchCompleted ? 'SEARCH RESULTS' : 'COLLECTION' }}</p>
+              <h2>{{ searchCompleted ? '相似图片' : '图库预览' }}</h2>
             </div>
             <div class="result-card__actions">
-              <button v-if="searchResults.length || searchLoading || searchError" class="result-card__cancel" type="button" @click="cancelSearch">取 消</button>
-              <span class="result-card__count">共 {{ searchResults.length || galleryImages.length }} 张</span>
+              <button v-if="searchCompleted || searchLoading || searchError" class="result-card__cancel" type="button" @click="cancelSearch">取 消</button>
+              <span class="result-card__count">共 {{ searchCompleted ? searchResults.length : galleryImages.length }} 张</span>
             </div>
           </div>
 
@@ -842,6 +858,10 @@ function onGridScroll(event) {
                 <small>{{ item.extension }} · {{ (item.similarity * 100).toFixed(1) }}%</small>
               </figcaption>
             </figure>
+          </div>
+
+          <div v-else-if="searchCompleted" class="card-empty">
+            <p>没有搜索结果</p>
           </div>
 
           <!-- 图库网格 -->

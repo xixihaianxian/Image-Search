@@ -1,5 +1,5 @@
 from pydantic import BaseModel,Field,ConfigDict
-from typing import Optional
+from typing import Annotated, Optional
 from typing import List
 from io import BytesIO
 
@@ -37,12 +37,16 @@ class DetailImageInfo(BaseModel):
         populate_by_name=True,
     )
 
+MAX_SEARCH_TOP = 200
+SearchTop = Annotated[int, Field(ge=0, le=MAX_SEARCH_TOP)]
+
+
 class ImageCollection(BaseModel):
     target_image:str=Field(validation_alias="targetImage",serialization_alias="targetImage")
     # image_album:List[str]=Field(validation_alias="imageAlbum",serialization_alias="imageAlbum")
     image_path:str=Field(validation_alias="imagePath",serialization_alias="imagePath")
     method:str=Field(validation_alias="method",serialization_alias="method")
-    top:int=Field(validation_alias="top",serialization_alias="top")
+    top:SearchTop
     model_config = ConfigDict(
         from_attributes=True,
         populate_by_name=True

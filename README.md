@@ -14,7 +14,7 @@
   - `swift`：基于 FAISS `IndexFlatIP` 的快速检索（计算相似度的方法仍然是余弦相似度）。
 - ✂️ **框选搜索**：在查询图上框选局部区域，用裁剪后的图像进行检索。
 - 🖱️ **图片右键菜单**：放大预览、复制路径、在资源管理器中定位、下载原图。
-- 🎛️ **TOP-K 可调**：拖动滑杆设置返回的相似图片数量（0–200）（仅在`FAISS`快速搜索时适用）。
+- 🎛️ **TOP-K 可调**：拖动滑杆设置返回的相似图片数量（0–200）。`slow` 和 `swift` 均受此上限限制，0 直接返回空结果。
 
 ---
 
@@ -84,7 +84,7 @@ ImageSearch/
   
   ```bash
   # clone master分支
-  git clone -b master https://github.com/xixihaianxian/Image-Search.git
+  git clone -b upgrade https://github.com/xixihaianxian/Image-Search.git
   ```
 
 - 项目提供了对应的 `requirements.txt`，请按需安装（建议使用虚拟环境）：
@@ -98,6 +98,10 @@ ImageSearch/
 
   # 下载所需的库
   pip install -r requirements.txt
+  
+  # 初始化数据库
+  cd database
+  python initialize_database.sql
   ```
 
   ```bash
@@ -231,10 +235,13 @@ macOS/Linux 使用 `export IMAGESEARCH_HOST_GALLERY=/absolute/path/to/photos`，
 
 特征向量以 `.npy` 落盘，目录结构为 `vector/<model>/<folder_id>/<相对路径>.npy`。
 
+新生成的 `imagefeatures.feature` 保存相对于 `vector_dir` 的路径，例如 `vgg16/1/album/photo.jpg.npy`。检索直接使用该字段定位特征文件；文件不存在时，特征生成步骤会重算并更新记录。图库目录和原图路径仍是绝对路径，跨机器移动原图后需重新登记图库。
+
 ---
 
 ## 注意事项
 
 - 特征向量、上传图片、缩略图、模型权重均在 `.gitignore` 中被忽略，clone 后需重新准备权重并生成特征。
 - 首次搜索前需先 `generate/features` 为图库提取特征（前端「开始搜索」会自动先调用）。
+- 模型首次使用时加载，后续在同一后端进程中复用，会占用内存或显存。如果在同路径替换权重，需重启后端并重新生成图库特征。
 - `slow` 搜索为全量遍历，图库较大时耗时明显；`swift`（FAISS）每次搜索会重建索引，适合图库规模固定的场景。
